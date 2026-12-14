@@ -20,6 +20,9 @@ import { bulkCategory, bulkDelete } from "./lib/bulk.js";
 import { fixFinding } from "./lib/checkup.js";
 import { isPeriodLocked } from "./lib/pastLock.js";
 import { fundTotals, sinkingFunds } from "./lib/sinking.js";
+import { carriedInto, splitPeriod } from "./lib/carryover.js";
+import { carryNoticed, carryStartedFresh, carryTurnedOff, carryTurnedOn } from "./lib/carrySettings.js";
+import { setAsidePerPeriod } from "./lib/setAsideHistory.js";
 import { creditReceived, periodIncome, periodSpending } from "./lib/totals.js";
 import { AccountModal, AccountsView } from "./components/AccountsView.jsx";
 import { CategoryManager } from "./components/CategoryManager.jsx";
@@ -36,7 +39,6 @@ import { ReportsView } from "./components/ReportsView.jsx";
 import { EntryName, ExpenseRow, MissingFromTemplate, NotDueThisPeriod, PayerLabel, RecurringRow, RowActions, SelectCell, UpcomingRow } from "./components/rows.jsx";
 import { SettingsModal } from "./components/SettingsModal.jsx";
 import { PayScheduleModal } from "./components/PayScheduleModal.jsx";
-import { perPeriodOf } from "./lib/paySchedule.js";
 import { isShared } from "./lib/people.js";
 import { StatementImport } from "./components/StatementImport.jsx";
 import { UpdateBanner } from "./components/UpdateBanner.jsx";
@@ -556,19 +558,24 @@ export default function App() {
   // due, the bill paid out of what was saved rather than this period's money.
   const funds = sinkingFunds(data, today);
   const fundsNow = fundTotals(funds);
-  const availableAfterCommitted = Math.max(0, effectiveIncome - totalCommitted + fundsNow.paidFromFund);
   const savingsGoal = data.savingsGoal || { monthly: 0 };
   // Kept per month, set aside per period: a fortnight sets aside 12/26 of it.
-  const setAside = perPeriodOf(savingsGoal.monthly, cal, curKey);
+  const setAside = setAsidePerPeriod(data, curKey);
+  // What the last periods carried in (a minus too), and how this period's
+  // money is shared out. Nothing carried in: exactly the 0.8.0 figures.
+  const carriedIn = carriedInto(data, curKey, today);
+  const split = splitPeriod({ carriedIn, income: effectiveIncome, spent: totalCommitted, paidFromFund: fundsNow.paidFromFund,
+    setAside, billsWanted: fundsNow.setAside });
+  const availableAfterCommitted = Math.max(0, split.available);
   // Store what was typed, apply what the period can actually cover - the same
   // split the percentage version used, so a lean month cannot silently rewrite
   // the goal. The gap is surfaced rather than hidden.
-  const savingsTarget = Math.min(setAside, availableAfterCommitted);
+  const savingsTarget = split.setAsideApplied;
   const savingsShortfall = Math.max(0, setAside - availableAfterCommitted);
   // Saving up for bills comes after the set-aside, out of what's still free.
-  const fundsTarget = Math.min(fundsNow.setAside, availableAfterCommitted - savingsTarget);
-  const leftToSpend = Math.max(0, availableAfterCommitted - savingsTarget - fundsTarget);
-  const remaining = effectiveIncome - totalCommitted;
+  const fundsTarget = split.billsSaved;
+  const leftToSpend = Math.max(0, split.carriedOut);
+  const remaining = carriedIn + effectiveIncome - totalCommitted;
   // Only bills due THIS period can be missing from it. Without the cycle check a
   // yearly bill would be reported missing in the eleven periods it is not due.
   // A weekly one is missing any of its dates the period has no copy for.
@@ -631,6 +638,33 @@ export default function App() {
     }
     stopSelecting();
   };
+  // The carry switch and "Start fresh" in Settings. Each asks first, with the
+  // real figures; the notice's buttons answer for themselves.
+  const onChangeCarry = (action) => {
+    const label = (k) => cal.label(k).primary;
+    const now = label(curKey);
+    if (action === "on") {
+      const next = { ...data, carry: carryTurnedOn(data, today) };
+      const carried = carriedInto(next, curKey, today);
+      if (!confirm(t("Carrying starts with {period}. {now} will start with {carried}. Your savings total may change.", { period: label(next.carry.from), now, carried: fmt(carried) }))) return;
+      save(next);
+    } else if (action === "off") {
+      const next = { ...data, carry: carryTurnedOff(data) };
+      const args = { now, now_amount: fmt(carriedInto(next, curKey, today)), carried: fmt(carriedIn), period: data.carry?.from ? label(data.carry.from) : now };
+      if (!confirm(cal.calendarMonths
+        ? t("{now} will start at {now_amount} instead of {carried}. Months from {period} go back to counting everything left over as saved, so your savings total may change.", args)
+        : t("{now} will start at {now_amount} instead of {carried}. Periods from {period} go back to counting everything left over as saved, so your savings total may change.", args))) return;
+      save(next);
+    } else if (action === "fresh") {
+      const next = { ...data, carry: carryStartedFresh(data, today) };
+      const args = { now, now_amount: fmt(carriedInto(next, curKey, today)), carried: fmt(carriedIn) };
+      if (!confirm(cal.calendarMonths
+        ? t("{now} will start at {now_amount} instead of {carried}. Past months stay as they are.", args)
+        : t("{now} will start at {now_amount} instead of {carried}. Past periods stay as they are.", args))) return;
+      save(next);
+    }
+  };
+
   const onChangeCutoff = (next) => {
     const clamped = Math.max(1, Math.min(28, next || 1));
     // A budget with a pay schedule changes payday by adding to the schedule,
@@ -866,7 +900,7 @@ export default function App() {
             <Dashboard
               funds={funds} fundsTarget={fundsTarget} paidFromFund={fundsNow.paidFromFund}
               data={data} cur={cur} curKey={curKey} today={today} cal={cal} fc={fc}
-              remaining={remaining}
+              remaining={remaining} carriedIn={carriedIn}
               remainingSub={fc.series.length < 2 || fc.lowestWithEveryday.date === fc.series[0].date
                 // Nothing ahead brings it lower than now: no dip worth naming.
                 ? (totalStillScheduled > 0 ? t("{amount} still scheduled", { amount: fmt(totalStillScheduled) }) : t("Everything's landed"))
@@ -876,6 +910,7 @@ export default function App() {
               dueBills={dueBills} totalCredits={totalCredits} totalCreditsPending={totalCreditsPending}
               savingsGoal={savingsGoal} setAside={setAside} savingsShortfall={savingsShortfall} savingsTarget={savingsTarget} leftToSpend={leftToSpend}
               effectiveIncome={effectiveIncome} spentByCat={spentByCat} isReceived={isReceived}
+              onCarryNotice={(answer) => save({ ...data, carry: answer === "off" ? carryTurnedOff(data) : carryNoticed(data) })}
               onSetTab={setTab} onEdit={setModal} patchCur={patchCur} save={save}
               onManageCategories={() => setCategoriesOpen(true)} onSetBudget={onSetBudget} onStartFresh={onStartFresh} />
           )}
@@ -1204,7 +1239,7 @@ export default function App() {
                       const inc = periodIncome(m, k, today, cal);
                       const credits = inc.credits;
                       const spent = periodSpending(m, k, today, cal).total;
-                      const rem = inc.total - spent;
+                      const rem = carriedInto(data, k, today) + inc.total - spent;
                       const color = rem >= 0 ? theme.success : theme.danger;
                       return (
                         <button key={k} onClick={() => setHistoryKey(k)} style={{
@@ -1251,7 +1286,7 @@ export default function App() {
             const inc = periodIncome(m, historyKey, today, cal);
             const credits = inc.credits;
             const effective = inc.total;
-            const rem = effective - spent;
+            const rem = carriedInto(data, historyKey, today) + effective - spent;
             return (
               <>
                 <button style={{ ...s.linkBtn, marginBottom: 16, fontSize: 14 }} onClick={() => setHistoryKey(null)}>{t("← Back to History")}</button>
@@ -1382,6 +1417,7 @@ export default function App() {
               onAddGoal={() => setModal({ type: "goal" })}
               onEditGoal={(g) => setModal({ type: "goal", editId: g.id })}
               onChangeIncome={(key, v) => patchMonth(key, { income: v })}
+              onChangeSetAside={(key, v) => patchMonth(key, { setAside: v })}
               onOpenPeriod={(key) => { setTab("history"); setHistoryKey(key); }} />
           )}
 
@@ -1679,7 +1715,7 @@ export default function App() {
             alert((parts.length ? t("Imported {what}.", { what: parts.join(", ") }) : t("Nothing was imported.")) +
               (counts.rules ? "\n\n" + tn(counts.rules, "{n} new import rule will file these for you next time.", "{n} new import rules will file these for you next time.") : "") +
               (spotted ? "\n\n" + tn(spotted, "{n} payment looks like a monthly bill. See the Recurring tab to make it recurring.", "{n} payments look like a monthly bill. See the Recurring tab to make them recurring.") : "") +
-              (isTauri ? "\n\n" + t("A backup was taken first — restore it from Settings → Data if anything looks wrong.") : ""));
+              (isTauri ? "\n\n" + t("A backup was taken first — restore it from Settings → Bank and data if anything looks wrong.") : ""));
           }} />
       )}
 
@@ -1766,6 +1802,7 @@ export default function App() {
           onChangePay={(opts) => { setSettingsOpen(false); setPayDialog(opts); }}
           onCheckup={() => { setSettingsOpen(false); setCheckupOpen(true); }}
           sample={sample}
+          onChangeCarry={onChangeCarry}
           onChangeLockPast={(n) => save({ ...data, lockPastMonths: n || undefined })}
           onWhatsNew={() => loadChangelog().then((all) => { setSettingsOpen(false); setWhatsNew({ entries: allNotes(all, import.meta.env.DEV), launch: false }); }).catch(() => { /* notes are a courtesy */ })}
           today={today}
